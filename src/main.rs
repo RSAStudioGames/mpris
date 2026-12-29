@@ -3,31 +3,12 @@ mod actions;
 use actions::*;
 
 use anyhow::Result;
-use base64::{Engine as _, engine::general_purpose};
 use futures_util::StreamExt;
 use openaction::*;
 use std::collections::HashMap;
 use zbus::fdo::DBusProxy;
 use zbus::{Connection, MatchRule, MessageStream, MessageType, Proxy};
 use zvariant::Value;
-
-async fn fetch_and_convert_to_data_url(url: &str) -> Result<String> {
-	let bytes = if url.starts_with("data:") {
-		return Ok(url.to_owned());
-	} else if url.starts_with("file:") {
-		let path = url.trim_start_matches("file://");
-		std::fs::read(path)?
-	} else {
-		let response = reqwest::get(url).await?;
-		response.bytes().await?.to_vec()
-	};
-
-	let mime_type = infer::get(&bytes)
-		.map(|info| info.mime_type())
-		.unwrap_or("application/octet-stream");
-	let base64_data = general_purpose::STANDARD.encode(&bytes);
-	Ok(format!("data:{};base64,{}", mime_type, base64_data))
-}
 
 async fn find_active_player(conn: &Connection) -> Result<String> {
 	let proxy = Proxy::new(
@@ -123,19 +104,13 @@ async fn change_volume(instance: &Instance, delta: f64) -> Result<()> {
 	Ok(())
 }
 
-async fn get_album_art(metadata: Option<&Value<'_>>) -> Option<String> {
-	fetch_and_convert_to_data_url(
-		&metadata?
-			.downcast_ref::<zvariant::Dict>()
-			.and_then(|dict| dict.get::<str, str>("mpris:artUrl").ok().flatten())
-			.map(|url| url.to_string())?,
-	)
-	.await
-	.ok()
-}
-
-async fn update_play_pause(instance: &Instance, image: Option<String>) -> OpenActionResult<()> {
-	instance.set_image(image, None).await
+async fn update_play_pause(status: Option<&Value<'_>>) {
+	let playing = status.and_then(|value| value.downcast_ref::<str>()) == Some("Playing");
+	for instance in visible_instances(PlayPauseAction::UUID).await {
+		if let Err(error) = instance.set_state(u16::from(playing)).await {
+			log::error!("Failed to update PlayPause: {}", error);
+		}
+	}
 }
 
 async fn update_repeat(instance: &Instance, loop_status: Option<&Value<'_>>) -> Result<()> {
@@ -168,16 +143,7 @@ async fn update_all() {
 		Ok(proxy) => proxy.get_property(property).await.ok(),
 		Err(_) => None,
 	};
-	for instance in visible_instances(PlayPauseAction::UUID).await {
-		if let Err(error) = update_play_pause(
-			&instance,
-			get_album_art(get_property("Metadata").await.as_ref()).await,
-		)
-		.await
-		{
-			log::error!("Failed to update PlayPause: {}", error);
-		}
-	}
+	update_play_pause(get_property("PlaybackStatus").await.as_ref()).await;
 	for instance in visible_instances(RepeatAction::UUID).await {
 		if let Err(error) =
 			update_repeat(&instance, get_property("LoopStatus").await.as_ref()).await
@@ -193,7 +159,7 @@ async fn update_all() {
 	}
 }
 
-async fn watch_album_art() {
+async fn watch_player_properties() {
 	let connection = match Connection::session().await {
 		Ok(conn) => conn,
 		Err(error) => {
@@ -284,7 +250,7 @@ async fn watch_album_art() {
 			}
 
 			let body: Result<(String, HashMap<String, Value>, Vec<String>), _> = msg.body();
-			let (interface, changed_properties, _) = match body {
+			let (interface, changed_properties, invalidated) = match body {
 				Ok(b) => b,
 				Err(error) => {
 					log::error!("Error reading message body: {}", error);
@@ -296,21 +262,16 @@ async fn watch_album_art() {
 				continue;
 			}
 
-			if let Some(playback_status_value) = changed_properties.get("PlaybackStatus")
-				&& playback_status_value.downcast_ref::<str>() == Some("Stopped")
+			let status = changed_properties.get("PlaybackStatus");
+			if status.and_then(|value| value.downcast_ref::<str>()) == Some("Stopped")
+				|| invalidated.iter().any(|name| name == "PlaybackStatus")
 			{
 				update_all().await;
 				continue;
 			}
 
-			let album_art_url = get_album_art(changed_properties.get("Metadata")).await;
-
-			if album_art_url.is_some() {
-				for instance in visible_instances(PlayPauseAction::UUID).await {
-					if let Err(error) = update_play_pause(&instance, album_art_url.clone()).await {
-						log::error!("Failed to update PlayPause: {}", error);
-					}
-				}
+			if status.is_some() {
+				update_play_pause(status).await;
 			}
 
 			if changed_properties.contains_key("LoopStatus") {
@@ -358,7 +319,7 @@ async fn main() -> OpenActionResult<()> {
 	register_action(VolumeUpAction {}).await;
 	register_action(VolumeDownAction {}).await;
 
-	tokio::spawn(watch_album_art());
+	tokio::spawn(watch_player_properties());
 
 	run(std::env::args().collect()).await
 }

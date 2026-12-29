@@ -17,7 +17,8 @@
 			"Icon": "icons/playpause",
 			"Tooltip": "Toggle the playback state",
 			"Controllers": ["Keypad"],
-			"States": [{ "Image": "actionDefaultImage" }]
+			"States": [{ "Image": "icons/play" }, { "Image": "icons/pause" }],
+			"DisableAutomaticStates": true
 		},
 		{
 			"UUID": "me.amankhanna.oampris.stop",
